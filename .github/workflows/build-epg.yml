@@ -1,0 +1,47 @@
+name: Build & Deploy Zapfy Smart EPG
+
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Smart EPG XMLTV bundles
+        run: |
+          python3 scripts/build_epg.py --out dist
+          echo '<!doctype html><meta charset="utf-8"><title>Zapfy Smart EPG CDN</title><p>Zapfy Smart EPG CDN — see <a href="status.json">status.json</a>.</p>' > dist/index.html
+          touch dist/.nojekyll
+          ls -lh dist/
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
