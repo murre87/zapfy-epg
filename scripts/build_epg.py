@@ -293,9 +293,9 @@ def splice_override(timeline: List[Prog], ov: Prog) -> List[Prog]:
                 end=max(p.end, ov.end),
                 title=clean_ws(p.title),
                 desc=clean_ws(p.desc) or ov.desc,
-                category="Zapfy Live",
+                category=ov.category if ov.live_override else (ov.category or p.category),
                 icon=p.icon or ov.icon,
-                live_override=True,
+                live_override=p.live_override or ov.live_override,
             )
             out.append(merged)
             ov = None  # already represented
