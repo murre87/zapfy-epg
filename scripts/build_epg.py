@@ -725,7 +725,8 @@ COUNTRY_XMLTV_FEEDS["AU"][1] = "https://iptv-epg.org/files/epg-au.xml.gz"
 def build_country(country: str, out_dir: str, now_ms: int) -> dict:
     t0 = time.time()
     min_end_ms = now_ms - 24 * 3600_000      # keep 24h archive/catchup
-    max_start_ms = now_ms + 8 * 86400_000    # 8 days ahead
+    days_ahead = 5 if country == "US" else 8
+    max_start_ms = now_ms + days_ahead * 86400_000
 
     feeds = COUNTRY_XMLTV_FEEDS[country]
     loaded_sources: List[Dict[str, SourceChannelData]] = []
@@ -800,8 +801,9 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
             if not merged:
                 continue
 
-            # Pick clean canonical channel id (prefer simple dot id like TV6.se / bbc1.uk, else zapfy.<cc>.<key>)
-            clean_id = next((r for r in raw_ids if not r.startswith("[") and " " not in r), None) or f"zapfy.{country.lower()}.{key}"
+            # Distinct zapfy.<cc>.<key> id guarantees matchedEpgId never collides with a provider's
+            # own tvg-id ("TV6.se"), while keeping upstream ids as <display-name> aliases for matching.
+            clean_id = f"zapfy.{country.lower()}.{key}"
             aliases = list(dict.fromkeys(display_names + [r for r in raw_ids if not r.startswith("[")]))[:6]
             if not aliases:
                 aliases = [clean_id]
