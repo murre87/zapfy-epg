@@ -445,10 +445,10 @@ def fetch_allente_playout(country: str) -> Dict[str, List[Prog]]:
                 title = (p.get("title") or "").strip()
                 if st and en and en > st and title:
                     desc = (p.get("shortDescription") or "").strip()
-                    genres = p.get("genres") or []
-                    is_sport = any("sport" in (g or "").lower() for g in genres) or bool(MOVIE_OR_LONG_HINT.search(title))
-                    cat = "Zapfy Live" if is_sport else (genres[0] if genres else "Zapfy Live")
-                    progs.append(Prog(st, en, title, desc, "Zapfy Live", live_override=True))
+                    genres = [g for g in (p.get("genres") or []) if g]
+                    is_sport = any("sport" in g.lower() for g in genres)
+                    cat = "Sport · Live" if is_sport else (genres[0] if genres else "")
+                    progs.append(Prog(st, en, title, desc, cat, live_override=is_sport))
             if progs:
                 out.setdefault(key, []).extend(progs)
         return out
@@ -610,7 +610,8 @@ def fetch_ronin_sport_overlays(country: str) -> Dict[str, List[Prog]]:
                 en = st + dur_min * 60_000
                 desc_parts = [x for x in [sport, league, extra] if x]
                 desc = " · ".join(dict.fromkeys(desc_parts))
-                progs.append(Prog(st, en, full_title, desc, "Zapfy Live", live_override=True))
+                cat_label = f"{sport} · Live" if sport else "Sport · Live"
+                progs.append(Prog(st, en, full_title, desc, cat_label, live_override=True))
         except Exception:
             pass
         return ch_key, dedup_timeline(progs)
@@ -667,7 +668,7 @@ def fetch_uk_football_overlays() -> Dict[str, List[Prog]]:
                     if any(low.startswith(pref) for pref in linear_prefixes) and "iplayer" not in low and "website" not in low and "app" not in low and "+" not in low:
                         _, key = normalize_channel(ch_name, "GB")
                         if len(key) >= 2:
-                            out.setdefault(key, []).append(Prog(st, en, title, desc, "Zapfy Live", live_override=True))
+                            out.setdefault(key, []).append(Prog(st, en, title, desc, "Football · Live", live_override=True))
     except Exception as e:
         print(f"[warn] UK live football overlay skipped: {e}", file=sys.stderr)
     for k in list(out.keys()):
@@ -837,7 +838,7 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
                 gz.write(f"    <title>{html.escape(p.title)}</title>\n")
                 if p.desc:
                     gz.write(f"    <desc>{html.escape(p.desc)}</desc>\n")
-                cat = "Zapfy Live" if p.live_override else p.category
+                cat = p.category or ("Sport · Live" if p.live_override else "")
                 if cat:
                     gz.write(f"    <category>{html.escape(cat)}</category>\n")
                 if p.icon:
