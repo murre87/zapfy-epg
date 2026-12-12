@@ -77,6 +77,11 @@ MOVIE_OR_LONG_HINT = re.compile(
 STRETCHED_MIN_MS = 210 * 60_000  # 3h 30m
 GAP_FILL_MIN_MS = 25 * 60_000    # 25m
 OVERLAP_SLACK_MS = 3 * 60_000    # 3m
+# Zapfy (Emil 2026-12-12): catch-up channels go up to 7 days back, but the free feeds keep only
+# about a day of history. Each build carries the programmes that already aired forward from the
+# previously published file, so the CDN accumulates a rolling 7-day archive.
+HISTORY_DAYS = 7
+PAGES_BASE = os.environ.get("ZAPFY_EPG_PAGES", "https://murre87.github.io/zapfy-epg")
 
 
 def normalize_channel(raw: str, country: str = "") -> Tuple[str, str]:
@@ -245,6 +250,57 @@ def load_xmltv_source(url: str, country: str, min_end_ms: int, max_start_ms: int
     for bucket in out.values():
         bucket.progs = dedup_timeline(bucket.progs)
     return out
+
+
+def load_previous_history(country: str, min_end_ms: int, now_ms: int) -> Dict[str, List[Prog]]:
+    """Already-aired programmes from the last published <CC>.xml.gz, keyed like build keys."""
+    try:
+        raw = fetch_bytes(f"{PAGES_BASE}/{country}.xml.gz", timeout=45)
+    except Exception as e:
+        print(f"[warn] [{country}] no previous file for history: {e}", file=sys.stderr)
+        return {}
+    prefix = f"zapfy.{country.lower()}."
+    out: Dict[str, List[Prog]] = {}
+    try:
+        for _, elem in ET.iterparse(io.BytesIO(raw), events=("end",)):
+            if elem.tag == "programme":
+                cid = (elem.attrib.get("channel") or "").strip()
+                if cid.startswith(prefix):
+                    st = parse_xmltv_time(elem.attrib.get("start") or "")
+                    en = parse_xmltv_time(elem.attrib.get("stop") or "")
+                    title = (elem.findtext("title") or "").strip()
+                    if st is not None and en is not None and en > st and en > min_end_ms and st < now_ms and title:
+                        icon_el = elem.find("icon")
+                        cat = (elem.findtext("category") or "").strip()
+                        out.setdefault(cid[len(prefix):], []).append(Prog(
+                            st, en, title,
+                            (elem.findtext("desc") or "").strip(),
+                            cat,
+                            (icon_el.attrib.get("src") or "").strip() if icon_el is not None else "",
+                            live_override=cat == "Sport · Live",
+                        ))
+            if elem.tag in ("programme", "channel"):
+                elem.clear()
+    except ET.ParseError as e:
+        print(f"[warn] [{country}] previous file unreadable: {e}", file=sys.stderr)
+        return {}
+    for k in out:
+        out[k].sort(key=lambda p: p.start)
+    return out
+
+
+def prepend_history(merged: List[Prog], history: List[Prog]) -> List[Prog]:
+    """Aired programmes from earlier builds, only before the fresh sources' first programme."""
+    if not history:
+        return merged
+    fresh_start = merged[0].start if merged else None
+    older = [p for p in history if fresh_start is None or p.end <= fresh_start + OVERLAP_SLACK_MS]
+    if not older:
+        return merged
+    if fresh_start is not None:
+        older[-1:] = [Prog(o.start, min(o.end, fresh_start), o.title, o.desc, o.category, o.icon, o.live_override)
+                      for o in older[-1:] if min(o.end, fresh_start) > o.start]
+    return older + merged
 
 
 def dedup_timeline(progs: List[Prog]) -> List[Prog]:
@@ -725,7 +781,7 @@ COUNTRY_XMLTV_FEEDS["AU"][1] = "https://iptv-epg.org/files/epg-au.xml.gz"
 
 def build_country(country: str, out_dir: str, now_ms: int) -> dict:
     t0 = time.time()
-    min_end_ms = now_ms - 24 * 3600_000      # keep 24h archive/catchup
+    min_end_ms = now_ms - HISTORY_DAYS * 86400_000  # 7-day archive for catch-up channels
     days_ahead = 5 if country == "US" else 8
     max_start_ms = now_ms + days_ahead * 86400_000
 
@@ -742,6 +798,9 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
 
     if not loaded_sources:
         raise RuntimeError(f"No XMLTV sources succeeded for {country}")
+
+    history = load_previous_history(country, min_end_ms, now_ms)
+    history_progs = 0
 
     allente = fetch_allente_playout(country)
     sport_overlays = fetch_uk_football_overlays() if country == "GB" else fetch_ronin_sport_overlays(country)
@@ -798,6 +857,10 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
                 if ov.end > min_end_ms and ov.start < max_start_ms:
                     merged = splice_override(merged, ov)
                     live_spliced += 1
+
+            before = len(merged)
+            merged = prepend_history(merged, history.get(key, []))
+            history_progs += len(merged) - before
 
             if not merged:
                 continue
@@ -859,6 +922,10 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
         "repairedStretchedBlocks": repaired_blocks,
         "liveSportOverlays": live_spliced,
         "sourcesUsed": len(loaded_sources),
+        "historyProgrammes": history_progs,
+        "oldestStartUtc": dt.datetime.fromtimestamp(
+            min((v[0].start for v in merged_by_key.values() if v), default=now_ms) / 1000.0, tz=dt.timezone.utc,
+        ).isoformat(),
         "elapsedSec": elapsed,
     }
     print(f"[{country}] DONE in {elapsed}s -> {total_channels} ch, {total_progs} progs, repaired={repaired_blocks}, liveSport={live_spliced}, size={size_bytes // 1024} KB")
