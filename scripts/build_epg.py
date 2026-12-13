@@ -723,11 +723,63 @@ COUNTRY_XMLTV_FEEDS: Dict[str, List[str]] = {
 COUNTRY_XMLTV_FEEDS["AU"][1] = "https://iptv-epg.org/files/epg-au.xml.gz"
 
 
+# Zapfy (Emil 2026-12-13): the guide keeps 7 days back for catch-up channels. No free source
+# publishes that much history, so each run carries forward the past programmes of the file it
+# published last time (read back from the Pages CDN). The archive grows by itself, up to 7 days.
+ARCHIVE_DAYS = 7
+PUBLISHED_BASE = os.environ.get("ZAPFY_EPG_PUBLISHED_BASE", "https://murre87.github.io/zapfy-epg")
+
+
+def load_published_archive(country: str, min_end_ms: int, before_ms: int) -> Dict[str, List[Prog]]:
+    """Past programmes (ended after min_end_ms, started before before_ms) from the last published
+    file, keyed by our own channel id. Empty on any error: a missing archive never fails a build."""
+    out: Dict[str, List[Prog]] = {}
+    try:
+        raw = fetch_bytes(f"{PUBLISHED_BASE}/{country}.xml.gz", timeout=60)
+    except Exception as e:
+        print(f"[warn] [{country}] no published archive: {e}", file=sys.stderr)
+        return out
+    try:
+        for _, elem in ET.iterparse(io.BytesIO(raw), events=("end",)):
+            if elem.tag == "programme":
+                cid = (elem.attrib.get("channel") or "").strip()
+                st = parse_xmltv_time(elem.attrib.get("start") or "")
+                en = parse_xmltv_time(elem.attrib.get("stop") or "")
+                title = (elem.findtext("title") or "").strip()
+                if cid and title and st is not None and en is not None and en > st and en > min_end_ms and st < before_ms:
+                    icon_el = elem.find("icon")
+                    out.setdefault(cid, []).append(Prog(
+                        st, en, title, (elem.findtext("desc") or "").strip(),
+                        (elem.findtext("category") or "").strip(),
+                        (icon_el.attrib.get("src") or "").strip() if icon_el is not None else "",
+                    ))
+                elem.clear()
+            elif elem.tag == "channel":
+                elem.clear()
+    except Exception as e:
+        print(f"[warn] [{country}] published archive unreadable: {e}", file=sys.stderr)
+        return {}
+    for cid in out:
+        out[cid].sort(key=lambda p: p.start)
+    return out
+
+
+def prepend_archive(merged: List[Prog], archived: List[Prog], now_ms: int) -> List[Prog]:
+    """Archived programmes that end before the new timeline begins (and are over), then the new ones."""
+    first_new = merged[0].start if merged else now_ms
+    cut = min(first_new, now_ms)
+    old = [p for p in archived if p.end <= cut]
+    return old + merged
+
+
 def build_country(country: str, out_dir: str, now_ms: int) -> dict:
     t0 = time.time()
     min_end_ms = now_ms - 24 * 3600_000      # keep 24h archive/catchup
     days_ahead = 5 if country == "US" else 8
     max_start_ms = now_ms + days_ahead * 86400_000
+
+    archive = load_published_archive(country, now_ms - ARCHIVE_DAYS * 86400_000, now_ms)
+    archived_progs = 0
 
     feeds = COUNTRY_XMLTV_FEEDS[country]
     loaded_sources: List[Dict[str, SourceChannelData]] = []
@@ -805,6 +857,9 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
             # Distinct zapfy.<cc>.<key> id guarantees matchedEpgId never collides with a provider's
             # own tvg-id ("TV6.se"), while keeping upstream ids as <display-name> aliases for matching.
             clean_id = f"zapfy.{country.lower()}.{key}"
+            before = len(merged)
+            merged = prepend_archive(merged, archive.get(clean_id, []), now_ms)
+            archived_progs += len(merged) - before
             aliases = list(dict.fromkeys(display_names + [r for r in raw_ids if not r.startswith("[")]))[:6]
             if not aliases:
                 aliases = [clean_id]
@@ -859,9 +914,11 @@ def build_country(country: str, out_dir: str, now_ms: int) -> dict:
         "repairedStretchedBlocks": repaired_blocks,
         "liveSportOverlays": live_spliced,
         "sourcesUsed": len(loaded_sources),
+        "archivedProgrammes": archived_progs,
+        "archiveDays": ARCHIVE_DAYS,
         "elapsedSec": elapsed,
     }
-    print(f"[{country}] DONE in {elapsed}s -> {total_channels} ch, {total_progs} progs, repaired={repaired_blocks}, liveSport={live_spliced}, size={size_bytes // 1024} KB")
+    print(f"[{country}] DONE in {elapsed}s -> {total_channels} ch, {total_progs} progs (archive {archived_progs}), repaired={repaired_blocks}, liveSport={live_spliced}, size={size_bytes // 1024} KB")
     return summary
 
 
